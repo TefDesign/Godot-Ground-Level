@@ -69,6 +69,7 @@ func _build_panel() -> void:
 	_add_check(box, "show_plane", "Ground Plane", "Translucent plane on Y = 0.")
 	_add_check(box, "show_height_line", "Height Line", "Line from the selected nodes to the ground, with a mark where it hits it.")
 	_add_check(box, "show_height_label", "Height Label", "Height of the selected nodes (green above the ground, red below).")
+	_add_check(box, "show_cut_outline", "Cut Outline", "Where the bounding box of the selected nodes cuts the ground.")
 	box.add_child(HSeparator.new())
 
 	_match_grid = CheckBox.new()

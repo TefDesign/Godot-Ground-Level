@@ -6,6 +6,8 @@ extends EditorPlugin
 ##   edited world (no node is added to the scene, nothing is saved or run).
 ## - For each selected Node3D, a vertical line from its origin to the ground,
 ##   a mark at the impact point and its height (green above, red below).
+## - When a selected node crosses Y = 0, the outline where its bounding box
+##   (AABB) cuts the ground.
 ## - A "Ground" menu in the 3D toolbar to change all of this. Every control is
 ##   bound to an editor setting (Editor Settings > Plugins > Ground Level).
 
@@ -21,6 +23,7 @@ const SETTING_MATCH_GRID := SETTINGS_PREFIX + "match_grid_color"
 const GRID_COLOR_SETTING := "editors/3d/primary_grid_color"
 const SETTING_SHOW_LINE := SETTINGS_PREFIX + "show_height_line"
 const SETTING_SHOW_LABEL := SETTINGS_PREFIX + "show_height_label"
+const SETTING_SHOW_CUT := SETTINGS_PREFIX + "show_cut_outline"
 
 const DEFAULT_ENABLED := true
 const DEFAULT_COLOR := Color(0.3, 0.5, 0.8)
@@ -29,11 +32,16 @@ const DEFAULT_SHOW_PLANE := true
 const DEFAULT_MATCH_GRID := false
 const DEFAULT_SHOW_LINE := true
 const DEFAULT_SHOW_LABEL := true
+const DEFAULT_SHOW_CUT := true
 
 const ABOVE_COLOR := Color(0.35, 0.9, 0.45)
 const BELOW_COLOR := Color(1.0, 0.35, 0.35)
 const OUTLINE_COLOR := Color(0.0, 0.0, 0.0, 0.6)
 const LABEL_BACKGROUND := Color(0.0, 0.0, 0.0, 0.65)
+const CUT_COLOR := Color(1.0, 0.75, 0.2)
+const CUT_FILL_COLOR := Color(1.0, 0.75, 0.2, 0.15)
+## Visual instances merged into one bounding box, per selected node.
+const MAX_CUT_INSTANCES := 256
 
 ## Size of the plane mesh; the shader fades it out well before its edges.
 const PLANE_SIZE := 10000.0
@@ -60,6 +68,7 @@ var _enabled := DEFAULT_ENABLED
 var _show_plane := DEFAULT_SHOW_PLANE
 var _show_line := DEFAULT_SHOW_LINE
 var _show_label := DEFAULT_SHOW_LABEL
+var _show_cut := DEFAULT_SHOW_CUT
 var _mesh: PlaneMesh
 var _material: ShaderMaterial
 var _instance := RID()
@@ -104,7 +113,7 @@ func _exit_tree() -> void:
 
 
 func _process(_delta: float) -> void:
-	if not _enabled or not (_show_line or _show_label):
+	if not _enabled or not (_show_line or _show_label or _show_cut):
 		return
 	# Redraw the overlays only when a selected node or a camera has moved.
 	var state := []
@@ -131,6 +140,7 @@ func _register_settings() -> void:
 	_add_setting(settings, SETTING_MATCH_GRID, DEFAULT_MATCH_GRID, TYPE_BOOL)
 	_add_setting(settings, SETTING_SHOW_LINE, DEFAULT_SHOW_LINE, TYPE_BOOL)
 	_add_setting(settings, SETTING_SHOW_LABEL, DEFAULT_SHOW_LABEL, TYPE_BOOL)
+	_add_setting(settings, SETTING_SHOW_CUT, DEFAULT_SHOW_CUT, TYPE_BOOL)
 
 
 func _add_setting(settings: EditorSettings, setting: String, default_value: Variant,
@@ -160,6 +170,7 @@ func _apply_settings() -> void:
 	_show_plane = settings.get_setting(SETTING_SHOW_PLANE)
 	_show_line = settings.get_setting(SETTING_SHOW_LINE)
 	_show_label = settings.get_setting(SETTING_SHOW_LABEL)
+	_show_cut = settings.get_setting(SETTING_SHOW_CUT)
 	var match_grid: bool = settings.get_setting(SETTING_MATCH_GRID)
 	var color: Color = settings.get_setting(SETTING_COLOR)
 	if match_grid and settings.has_setting(GRID_COLOR_SETTING):
@@ -172,6 +183,7 @@ func _apply_settings() -> void:
 		SETTING_SHOW_PLANE: _show_plane,
 		SETTING_SHOW_LINE: _show_line,
 		SETTING_SHOW_LABEL: _show_label,
+		SETTING_SHOW_CUT: _show_cut,
 		SETTING_MATCH_GRID: match_grid,
 		SETTING_COLOR: color,
 		SETTING_OPACITY: opacity,
@@ -234,7 +246,7 @@ func _editor_scenario() -> RID:
 # --- Height markers ---------------------------------------------------------
 
 func _forward_3d_force_draw_over_viewport(overlay: Control) -> void:
-	if not _enabled or not (_show_line or _show_label):
+	if not _enabled or not (_show_line or _show_label or _show_cut):
 		return
 	var viewport := _viewport_for_overlay(overlay)
 	if viewport == null:
@@ -252,6 +264,8 @@ func _forward_3d_force_draw_over_viewport(overlay: Control) -> void:
 	var font := theme.get_font("bold", "EditorFonts")
 	var font_size := theme.get_font_size("main_size", "EditorFonts")
 	for node in nodes:
+		if _show_cut:
+			_draw_cut_outline(overlay, camera, to_overlay, editor_scale, node)
 		_draw_marker(overlay, camera, to_overlay, editor_scale, font, font_size, node.global_position)
 
 
@@ -311,6 +325,92 @@ func _draw_label(overlay: Control, camera: Camera3D, to_overlay: Vector2, editor
 	overlay.draw_rect(box, LABEL_BACKGROUND)
 	overlay.draw_string(font, Vector2(box.position.x + padding.x, box.end.y - padding.y),
 			text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, color)
+
+
+## Outline (and light fill) of the section of the node's bounding box by the
+## plane Y = 0. Nothing is drawn if the box does not cross the plane.
+func _draw_cut_outline(overlay: Control, camera: Camera3D, to_overlay: Vector2, editor_scale: float,
+		node: Node3D) -> void:
+	var section := cut_polygon(bounding_box_corners(node))
+	if section.size() < 3:
+		return
+	# The fill needs the whole polygon in front of the camera.
+	var fill := PackedVector2Array()
+	for point in section:
+		if camera.is_position_behind(point):
+			fill.clear()
+			break
+		fill.append(camera.unproject_position(point) * to_overlay)
+	if fill.size() >= 3:
+		overlay.draw_colored_polygon(fill, CUT_FILL_COLOR)
+	# The outline is clipped edge by edge, so it still shows up close.
+	for i in section.size():
+		var segment := clip_segment(camera, section[i], section[(i + 1) % section.size()])
+		if segment.size() != 2:
+			continue
+		var a := camera.unproject_position(segment[0]) * to_overlay
+		var b := camera.unproject_position(segment[1]) * to_overlay
+		overlay.draw_line(a, b, OUTLINE_COLOR, 4.0 * editor_scale, true)
+		overlay.draw_line(a, b, CUT_COLOR, 2.0 * editor_scale, true)
+
+
+## The 8 world-space corners of the node's bounding box: its own AABB for a
+## VisualInstance3D, else the AABBs of its visual descendants merged in the
+## node's space (like a character scene with a mesh child). Empty if none.
+static func bounding_box_corners(node: Node3D) -> PackedVector3Array:
+	var to_node := node.global_transform.affine_inverse()
+	var box := AABB()
+	var found := false
+	var instances: Array[Node] = [node]
+	if not node is VisualInstance3D:
+		instances = node.find_children("*", "VisualInstance3D", true, false)
+	for i in mini(instances.size(), MAX_CUT_INSTANCES):
+		var instance := instances[i] as VisualInstance3D
+		if not instance.is_visible_in_tree():
+			continue
+		var local_box := instance.get_aabb()
+		var to_box := to_node * instance.global_transform
+		for c in 8:
+			var corner := to_box * local_box.get_endpoint(c)
+			if found:
+				box = box.expand(corner)
+			else:
+				box = AABB(corner, Vector3.ZERO)
+				found = true
+	var corners := PackedVector3Array()
+	if found:
+		for c in 8:
+			corners.append(node.global_transform * box.get_endpoint(c))
+	return corners
+
+
+## Section of a box (8 corners, AABB.get_endpoint order) by the plane Y = 0,
+## as a convex polygon of points on the plane, in order. Empty if the box does
+## not cross the plane.
+static func cut_polygon(corners: PackedVector3Array) -> PackedVector3Array:
+	if corners.size() != 8:
+		return PackedVector3Array()
+	var points := PackedVector2Array()
+	# The 12 edges of the box: corners whose indices differ by one bit.
+	for a in 8:
+		for bit in [1, 2, 4]:
+			var b: int = a | bit
+			if b == a:
+				continue
+			var ya := corners[a].y
+			var yb := corners[b].y
+			if (ya < 0.0) == (yb < 0.0):
+				continue
+			var p := corners[a].lerp(corners[b], ya / (ya - yb))
+			points.append(Vector2(p.x, p.z))
+	if points.size() < 3:
+		return PackedVector3Array()
+	var hull := Geometry2D.convex_hull(points)
+	var polygon := PackedVector3Array()
+	# convex_hull() repeats the first point at the end.
+	for i in hull.size() - 1:
+		polygon.append(Vector3(hull[i].x, 0.0, hull[i].y))
+	return polygon
 
 
 ## World units covered by one overlay pixel at the depth of `point`, or 0 if
