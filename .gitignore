@@ -1,0 +1,12 @@
+# Godot cache
+.godot/
+*.import
+
+# macOS
+.DS_Store
+
+# Claude Code working notes (local only, public repository)
+CLAUDE.md
+
+# Asset Store upload files (local only)
+docs/store/
